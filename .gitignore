@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+build/
+dist/
+bundle/tor-bundle.tar.gz
+*.spec
+.venv/

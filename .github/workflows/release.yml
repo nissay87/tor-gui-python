@@ -1,0 +1,187 @@
+name: release  # TorGUIPython: PyInstaller builds (lite + full)
+
+# Tag a version (git tag v0.1.0 && git push --tags) or run it by hand from the Actions tab.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tor_version:
+        description: "Tor Expert Bundle version (empty = latest stable)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  # Tor Browser Developers signing key (check it against
+  # https://support.torproject.org/tbb/how-to-verify-signature/ ).
+  TOR_SIGNING_FPR: EF6E286DDA85EA2A4BA7DE684E2C6E8793298290
+
+jobs:
+  # ------------------------------------------------------------------
+  # 1) Download the official Tor Expert Bundles once, verify them once.
+  # ------------------------------------------------------------------
+  tor-bundles:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tag must match the app version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          APP=$(grep -m1 '^APP_VERSION' tor_gui.py | cut -d'"' -f2)
+          test "v$APP" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != APP_VERSION v$APP in tor_gui.py"; exit 1; }
+
+      - name: Download and verify the bundles (SHA-256 + GPG)
+        env:
+          TOR_VERSION: ${{ github.event.inputs.tor_version }}
+        run: |
+          set -euo pipefail
+          VER="$TOR_VERSION"
+          if [ -z "$VER" ]; then
+            VER=$(python3 - <<'PY'
+          import json, re, urllib.request
+          try:
+              print(json.load(urllib.request.urlopen("https://aus1.torproject.org/torbrowser/update_3/release/downloads.json"))["version"])
+          except Exception:
+              html = urllib.request.urlopen("https://dist.torproject.org/torbrowser/").read().decode()
+              vs = re.findall(r'href="(\d+(?:\.\d+)+)/"', html)
+              print(max(vs, key=lambda v: tuple(int(x) for x in v.split("."))))
+          PY
+            )
+          fi
+          echo "Tor Expert Bundle version: $VER"
+          mkdir -p out
+          echo "$VER" > out/tor-version.txt
+
+          BASE="https://dist.torproject.org/torbrowser/$VER"
+          curl -fsSL -o sums.txt     "$BASE/sha256sums-signed-build.txt"
+          curl -fsSL -o sums.txt.asc "$BASE/sha256sums-signed-build.txt.asc"
+
+          # GPG: the checksum file must be signed by the Tor Browser Developers key
+          gpg --batch --keyserver hkps://keys.openpgp.org --recv-keys "$TOR_SIGNING_FPR" \
+            || gpg --batch --keyserver hkps://keyserver.ubuntu.com --recv-keys "$TOR_SIGNING_FPR"
+          gpg --batch --status-fd 1 --verify sums.txt.asc sums.txt | tee gpg.txt
+          grep -q "VALIDSIG.*$TOR_SIGNING_FPR" gpg.txt
+
+          # SHA-256: each bundle must match the (now trusted) checksum file
+          for P in windows-x86_64 linux-x86_64 macos-x86_64 macos-aarch64; do
+            NAME="tor-expert-bundle-$P-$VER.tar.gz"
+            curl -fsSL -o "$NAME" "$BASE/$NAME"
+            WANT=$(grep " $NAME\$" sums.txt | awk '{print tolower($1)}')
+            GOT=$(sha256sum "$NAME" | awk '{print $1}')
+            test -n "$WANT" && test "$WANT" = "$GOT" || { echo "SHA-256 problem for $NAME"; exit 1; }
+            mv "$NAME" "out/tor-bundle-$P.tar.gz"
+            echo "OK $NAME"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tor-bundles
+          path: out/*
+
+  # ------------------------------------------------------------------
+  # 2) Build lite + full for each platform with PyInstaller.
+  # ------------------------------------------------------------------
+  build:
+    needs: tor-bundles
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows-x64, os: windows-latest, bundle: windows-x86_64 }
+          - { name: linux-x64,   os: ubuntu-22.04,   bundle: linux-x86_64 }
+          - { name: macos-arm64, os: macos-latest,   bundle: macos-aarch64 }
+          - { name: macos-x64,   os: macos-15-intel, bundle: macos-x86_64 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: tkinter (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y python3-tk tk-dev
+
+      - name: Install PyInstaller
+        run: python -m pip install -r requirements-build.txt
+
+      - name: Tests
+        if: runner.os == 'Linux'
+        run: python -m unittest discover -s tests -v
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: tor-bundles
+          path: tor-bundles
+
+      - name: Build lite and full
+        env:
+          NAME: ${{ matrix.name }}
+          BUNDLE: ${{ matrix.bundle }}
+        run: |
+          set -euo pipefail
+          python packaging/build.py lite --label "$NAME"
+          python packaging/build.py full --label "$NAME" --bundle "tor-bundles/tor-bundle-$BUNDLE.tar.gz"
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: torgui-python-${{ matrix.name }}
+          path: dist/TorGUIPython-*
+
+  # ------------------------------------------------------------------
+  # 3) Checksums + GitHub release (tags only).
+  # ------------------------------------------------------------------
+  publish:
+    needs: [tor-bundles, build]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: torgui-python-*
+          merge-multiple: true
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: tor-bundles
+          path: tor-bundles
+
+      - name: Checksums and release notes
+        run: |
+          cd dist && sha256sum TorGUIPython-* > SHA256SUMS.txt && cat SHA256SUMS.txt && cd ..
+          TV=$(cat tor-bundles/tor-version.txt)
+          cat > notes.md <<EOF
+          ## Downloads
+
+          | Platform | Full (Tor inside, works offline) | Lite (small; downloads Tor on first run) |
+          |---|---|---|
+          | Windows 64-bit | \`TorGUIPython-full-windows-x64.exe\` | \`TorGUIPython-lite-windows-x64.exe\` |
+          | Linux 64-bit | \`TorGUIPython-full-linux-x64.tar.gz\` | \`TorGUIPython-lite-linux-x64.tar.gz\` |
+          | macOS Apple Silicon | \`TorGUIPython-full-macos-arm64.zip\` | \`TorGUIPython-lite-macos-arm64.zip\` |
+          | macOS Intel | \`TorGUIPython-full-macos-x64.zip\` | \`TorGUIPython-lite-macos-x64.zip\` |
+
+          Full builds embed **Tor Expert Bundle $TV** (SHA-256 and GPG-signature checked while building).
+          Verify your download with \`SHA256SUMS.txt\`. See the README for first-run notes
+          (Windows SmartScreen, macOS Gatekeeper, Linux tkinter).
+          EOF
+          sed -i 's/^          //' notes.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: dist/*
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          body_path: notes.md
